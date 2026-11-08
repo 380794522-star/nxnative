@@ -68,6 +68,7 @@ typedef struct thr {
     int native_wait;          // nesting depth of a blocking native HLE wait (G held)
     int host_owned;            // a guest thread the host created itself (dm_guest_thread_spawn): it waits in host code and is not one of the game's threads
     uint64_t wseq;             // Sequence number of wait registration: at equal priority first come, first woken (same order as the Horizon kernel's KThread wait tree)
+    uint64_t wlog_t0; uint32_t wlog_by;   // DM_WAITLOG diagnostic: when this wait began and the handle that woke it
     struct thr *next;          // Wait chain
     struct thr *all;           // All-threads chain (for the state dump)
     int last_svc; uint64_t last_lr;
@@ -262,12 +263,24 @@ static void note_runnable(thr_t *t) {
     if (t->prio < self->prio && t->mask == 1ull << (self->core & 63) && !(self->mask & ~t->mask)) self->yield_pending = 1;   // a waker that can run on another core is not held (dm_yield_to_core_peers)
 }
 static void wake(thr_t *t, int64_t res) {
+    thr_t *self = pthread_getspecific(g_keythr); if (self) t->wlog_by = self->handle;   // DM_WAITLOG: who woke this wait
     wait_unlink(t); t->wkind = 0; t->woke = 1; t->wres = res; pthread_cond_signal(&t->cv);
     note_runnable(t);
+}
+// DM_WAITLOG=<ms> (diagnostic): log every wait that lasted at least <ms> with its kind, address, key, the waker's handle and the guest call site (lr)
+static int waitlog_ms(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_WAITLOG"); v = e && *e ? atoi(e) : 0; } return v; }
+static void waitlog_done(const thr_t *t, int kind, int64_t res) {
+    if (!waitlog_ms()) return;
+    uint64_t d = (now_ns() - t->wlog_t0) / 1000000;
+    if (d < (uint64_t)waitlog_ms()) return;
+    LOG("[wait] %#x kind %d addr %#llx key %#llx %llu ms res %lld by %#x lr %#llx",
+        t->handle, kind, (unsigned long long)t->waddr, (unsigned long long)t->wkey, (unsigned long long)d, (long long)res,
+        t->wlog_by, (unsigned long long)t->last_lr);
 }
 // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT
 static int64_t block(thr_t *t, int kind, int64_t ns) {
     t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
+    t->wlog_t0 = now_ns(); t->wlog_by = 0;
     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     hand_leave(t);
     struct timespec dl;
@@ -279,12 +292,13 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
         int rc;
         if (det_wait) {
             uint64_t now = guest_ns();
-            if (now >= guest_deadline) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
+            if (now >= guest_deadline) { wait_unlink(t); t->wkind = 0; waitlog_done(t, kind, R_TIMEOUT); return R_TIMEOUT; }
             (void)(guest_deadline - now);
             rc = pthread_cond_wait(&t->cv, &G);
         } else rc = ns > 0 ? pthread_cond_timedwait(&t->cv, &G, &dl) : pthread_cond_wait(&t->cv, &G);
-        if (rc == ETIMEDOUT && !t->woke && (!det_wait || guest_ns() >= guest_deadline)) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
+        if (rc == ETIMEDOUT && !t->woke && (!det_wait || guest_ns() >= guest_deadline)) { wait_unlink(t); t->wkind = 0; waitlog_done(t, kind, R_TIMEOUT); return R_TIMEOUT; }
     }
+    waitlog_done(t, kind, t->wres);
     return t->wres;
 }
 
